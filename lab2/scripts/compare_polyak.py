@@ -1,8 +1,8 @@
 from time import perf_counter
 import numpy as np
-from scipy.optimize import minimize
 
 from oracles.constrained_markowitz import ConstrainedMarkowitzOracle
+from scripts.polyak_projection import ProjectionWork
 from scripts.lab3_regularization_tradeoff import (
     feasible_projection,
     constrained_reference,
@@ -14,85 +14,62 @@ MAX_ITER = 20000
 
 
 def projected_polyak(oracle, w0, f_star, strategy):
+    if strategy not in ("pgd", "classic", "level"):
+        raise ValueError(strategy)
+
     L = np.linalg.eigvalsh(oracle.A)[-1]
     w = w0.copy()
+    work = ProjectionWork()
+    gradient_evaluations = 0
+    max_violation = oracle.violations(w)["max"]
+    pg = None
+    gap = oracle.f(w) - f_star
+    status = "iteration_limit"
+    error = ""
 
     for k in range(MAX_ITER + 1):
-        g = oracle.grad(w)
-        gap = oracle.f(w) - f_star
+        try:
+            gradient_evaluations += 1
+            g = oracle.grad(w)
+            w_ref = feasible_projection(w - g / L, oracle, work=work)
+            pg = float(L * np.linalg.norm(w - w_ref))
+            if pg <= TOL:
+                status = "converged"
+                break
+            if k == MAX_ITER:
+                break
 
-        w_ref = feasible_projection(w - g / L, oracle)
-        pg = L * np.linalg.norm(w - w_ref)
-
-        if pg <= TOL or k == MAX_ITER:
+            if strategy == "pgd":
+                next_w = w_ref
+            elif strategy == "classic":
+                eta = max(gap, 0.0) / (g @ g)
+                next_w = feasible_projection(w - eta * g, oracle, work=work)
+            else:
+                level = (-g, gap - g @ w)
+                next_w = feasible_projection(w, oracle, level=level, work=work)
+        except (RuntimeError, ValueError, FloatingPointError) as exc:
+            status = "method_error"
+            error = str(exc)
             break
 
-        if strategy == "pgd":
-            w = w_ref
-
-        elif strategy == "classic":
-            eta = max(gap, 0.0) / (g @ g)
-            w = feasible_projection(w - eta * g, oracle)
-
-        elif strategy == "level":
-            if gap <= 0:
-                raise RuntimeError("Reference accuracy is insufficient")
-
-            # Нормировка ограничения для SLSQP
-            scale = np.linalg.norm(g)
-            normal = g / scale
-            level = gap / scale
-
-            constraints = [
-                {
-                    "type": "eq",
-                    "fun": lambda z: z.sum() - 1,
-                    "jac": lambda z: np.ones_like(z),
-                },
-                {
-                    "type": "ineq",
-                    "fun": lambda z: -level - normal @ (z - w),
-                    "jac": lambda z: -normal,
-                },
-            ]
-
-            if oracle.r_min is not None:
-                constraints.append({
-                    "type": "ineq",
-                    "fun": lambda z: oracle.ret(z) - oracle.r_min,
-                    "jac": lambda z: oracle.b,
-                })
-
-            res = minimize(
-                lambda z: 0.5 * np.sum((z - w) ** 2),
-                w_ref,
-                jac=lambda z: z - w,
-                bounds=[(0, oracle.w_max)] * oracle.dim,
-                constraints=constraints,
-                method="SLSQP",
-                options={"ftol": 1e-15, "maxiter": 500},
-            )
-
-            if not res.success:
-                raise RuntimeError(res.message)
-
-            if not oracle.is_feasible(res.x, tol=1e-8):
-                raise RuntimeError("Infeasible projection")
-
-            if constraints[1]["fun"](res.x) < -1e-10:
-                raise RuntimeError("Level constraint violated")
-
-            w = res.x
-
-        else:
-            raise ValueError(strategy)
+        w = next_w
+        gap = oracle.f(w) - f_star
+        max_violation = max(max_violation, oracle.violations(w)["max"])
+        pg = None
 
     return {
         "iterations": k,
+        "gradient_evaluations": gradient_evaluations,
+        "projection_calls": work.projections,
+        "capped_simplex_calls": work.capped_simplex_calls,
+        "auxiliary_optimizer_calls": work.auxiliary_solves,
         "pg_norm": pg,
-        "converged": pg <= TOL,
-        "gap": oracle.f(w) - f_star,
-        "violation": oracle.violations(w)["max"],
+        "converged": status == "converged",
+        "gap": float(gap),
+        "violation": float(oracle.violations(w)["max"]),
+        "max_trajectory_violation": float(max_violation),
+        "status": status,
+        "error": error,
     }
 
 

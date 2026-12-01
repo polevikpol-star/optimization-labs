@@ -4,53 +4,14 @@ Run from lab2/: python -m scripts.lab3_regularization_tradeoff
 from pathlib import Path
 import csv
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import linprog, minimize
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from oracles.constrained_markowitz import ConstrainedMarkowitzOracle
+from scripts.polyak_projection import feasible_projection
 
 OUT = Path(__file__).resolve().parents[1] / 'results' / 'lab3_regularization'
-
-
-def capped_simplex_projection(v, cap, tol=1e-13):
-    """Euclidean projection onto {0 <= w_i <= cap, sum(w)=1}, via bisection."""
-    v = np.asarray(v, dtype=float)
-    if len(v) * cap < 1:
-        raise ValueError('Empty capped simplex')
-    lo, hi = float(np.min(v) - cap), float(np.max(v))
-    for _ in range(100):
-        mid = (lo + hi) / 2
-        z = np.clip(v - mid, 0, cap)
-        if z.sum() > 1:
-            lo = mid
-        else:
-            hi = mid
-        if hi-lo < tol:
-            break
-    return np.clip(v - (lo+hi)/2, 0, cap)
-
-
-def feasible_projection(v, oracle):
-    """Exact numerical Euclidean projection, enforcing budget, cap and return.
-
-    No risk_max in this experiment. Risk is still measured in output.
-    """
-    cons = [{'type': 'eq', 'fun': lambda w: float(np.sum(w)-1),
-             'jac': lambda w: np.ones_like(w)}]
-    if oracle.r_min is not None:
-        cons.append({'type': 'ineq', 'fun': lambda w: oracle.ret(w)-oracle.r_min,
-                     'jac': lambda w: oracle.b.copy()})
-    init = capped_simplex_projection(v, oracle.w_max)
-    if oracle.is_feasible(init, tol=1e-10):
-        return init
-    res = minimize(lambda w: 0.5 * np.sum((w-v)**2), init,
-                   jac=lambda w: w-v, method='SLSQP',
-                   bounds=[(0, oracle.w_max)]*oracle.dim,
-                   constraints=cons, options={'maxiter': 500, 'ftol': 1e-13})
-    if not oracle.is_feasible(res.x, tol=1e-8):
-        raise RuntimeError(f'Projection failed: {res.message}; violations={oracle.violations(res.x)}')
-    return res.x
 
 
 def projected_gd(oracle, alpha, w0, max_iter=3000, tol=1e-8):
@@ -72,24 +33,100 @@ def projected_gd(oracle, alpha, w0, max_iter=3000, tol=1e-8):
     return w, k+1, pg_norms[-1], np.array(fvals)
 
 
-def constrained_reference(oracle, alpha=0):
-    """High accuracy constrained reference using SLSQP (not the unconstrained x_star)."""
-    cons = [{'type': 'eq', 'fun': lambda w: w.sum()-1,
-             'jac': lambda w: np.ones(oracle.dim)}]
+REFERENCE_PG_TOL = 1e-9
+REFERENCE_FEAS_TOL = 2e-12
+
+
+def _linear_constraints(oracle):
+    """Return normalized equality and inequality rows, with inequalities >=."""
+    rows = [np.ones(oracle.dim)]
+    rhs = [1.0]
     if oracle.r_min is not None:
-        cons.append({'type': 'ineq', 'fun': lambda w: oracle.ret(w)-oracle.r_min,
-                     'jac': lambda w: oracle.b.copy()})
-    def obj(w): return oracle.f(w) + alpha/2*np.dot(w,w)
-    def grad(w): return oracle.grad(w) + alpha*w
-    x0 = oracle.feasible_start()
-    if x0 is None:
-        raise ValueError('No feasible start')
-    res = minimize(obj, x0, jac=grad, method='SLSQP',
-                   constraints=cons, bounds=[(0,oracle.w_max)]*oracle.dim,
+        scale = np.linalg.norm(oracle.b)
+        if scale:
+            rows.append(oracle.b / scale)
+            rhs.append(oracle.r_min / scale)
+        elif oracle.r_min > 0:
+            raise ValueError("Infeasible return constraint")
+    return np.array(rows), np.array(rhs)
+
+
+def reference_value_bounds(oracle, w, alpha=0):
+    """Bound the optimum with a feasible objective and a linearization LP dual."""
+    rows, rhs = _linear_constraints(oracle)
+    grad = oracle.grad(w) + alpha * w
+    # Scaling the LP cost keeps its reduced costs above the solver's tolerances.
+    scale = np.linalg.norm(grad) or 1.0
+    cost = grad / scale
+    lp = linprog(cost, A_eq=rows[:1], b_eq=rhs[:1],
+                 A_ub=-rows[1:] if len(rows) > 1 else None,
+                 b_ub=-rhs[1:] if len(rows) > 1 else None,
+                 bounds=[(0, oracle.w_max)] * oracle.dim)
+    if not lp.success:
+        raise RuntimeError(f"Reference bound LP failed: {lp.message}")
+
+    # Evaluate the LP Lagrangian minimum over the box with the returned duals.
+    equality = lp.eqlin.marginals
+    inequality = np.minimum(lp.ineqlin.marginals, 0)
+    reduced_cost = cost - equality @ rows[:1] + inequality @ rows[1:]
+    linear_lower = (equality @ rhs[:1] - inequality @ rhs[1:]
+                    + oracle.w_max * np.minimum(reduced_cost, 0).sum())
+    upper = oracle.f(w) + alpha / 2 * (w @ w)
+    lower = upper - grad @ w + scale * linear_lower
+    rounding = 32 * np.finfo(float).eps * (
+        abs(upper) + np.abs(grad) @ np.abs(w) + scale
+    )
+    return float(lower - rounding), float(upper)
+
+
+def _polish_reference(w, hessian, linear, rows, rhs, cap):
+    """Solve the equality KKT system on the active face suggested by SLSQP."""
+    near_lower = w <= 1e-8
+    near_upper = w >= cap - 1e-8
+    free = ~(near_lower | near_upper)
+    fixed = np.where(near_upper, cap, 0.0)
+    if not np.any(free):
+        return fixed
+
+    active = np.r_[True, rows[1:] @ w - rhs[1:] <= 1e-8]
+    constraints = rows[active][:, free]
+    h_free = hessian[np.ix_(free, free)]
+    kkt = np.block([[h_free, constraints.T],
+                    [constraints, np.zeros((len(constraints), len(constraints)))]])
+    targets = np.r_[linear[free] - (hessian @ fixed)[free],
+                    rhs[active] - rows[active] @ fixed]
+    solution = np.linalg.lstsq(kkt, targets, rcond=None)[0]
+    fixed[free] = solution[:np.count_nonzero(free)]
+    return fixed
+
+
+def constrained_reference(oracle, alpha=0):
+    """Solve the scaled quadratic and verify first-order optimality independently."""
+    hessian = oracle.A + alpha * np.eye(oracle.dim)
+    L = np.linalg.eigvalsh(hessian)[-1]
+    rows, rhs = _linear_constraints(oracle)
+    constraints = [{'type': 'eq', 'fun': lambda w: rows[0] @ w - rhs[0],
+                    'jac': lambda w: rows[0]}]
+    if len(rows) > 1:
+        constraints.append({'type': 'ineq', 'fun': lambda w: rows[1] @ w - rhs[1],
+                            'jac': lambda w: rows[1]})
+
+    def grad(w):
+        return (oracle.grad(w) + alpha * w) / L
+
+    x0 = feasible_projection(np.full(oracle.dim, 1 / oracle.dim), oracle)
+    res = minimize(lambda w: (oracle.f(w) + alpha / 2 * (w @ w)) / L,
+                   x0, jac=grad, method='SLSQP', constraints=constraints,
+                   bounds=[(0, oracle.w_max)] * oracle.dim,
                    options={'maxiter': 2000, 'ftol': 1e-13})
-    if not oracle.is_feasible(res.x, 1e-8):
-        raise RuntimeError(f'Reference infeasible: {res.message}')
-    return res.x
+    candidate = _polish_reference(res.x, hessian / L, oracle.b_lam / L,
+                                  rows, rhs, oracle.w_max)
+    for w in (candidate, res.x):
+        if np.all(np.isfinite(w)) and oracle.is_feasible(w, REFERENCE_FEAS_TOL):
+            pg = L * np.linalg.norm(w - feasible_projection(w - grad(w), oracle))
+            if pg <= REFERENCE_PG_TOL:
+                return w
+    raise RuntimeError(f"Reference failed verification (SLSQP {res.status}: {res.message})")
 
 
 def main():
