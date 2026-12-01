@@ -13,10 +13,11 @@ TOL = 1e-8
 MAX_ITER = 20000
 
 
-def projected_polyak(oracle, w0, f_star, strategy):
+def projected_polyak(oracle, w0, f_star, strategy, *, observe=None):
     if strategy not in ("pgd", "classic", "level"):
         raise ValueError(strategy)
 
+    started = perf_counter() if observe is not None else None
     L = np.linalg.eigvalsh(oracle.A)[-1]
     w = w0.copy()
     work = ProjectionWork()
@@ -33,6 +34,8 @@ def projected_polyak(oracle, w0, f_star, strategy):
             g = oracle.grad(w)
             w_ref = feasible_projection(w - g / L, oracle, work=work)
             pg = float(L * np.linalg.norm(w - w_ref))
+            if observe is not None:
+                observe(k, perf_counter() - started, pg, float(gap))
             if pg <= TOL:
                 status = "converged"
                 break
@@ -73,41 +76,27 @@ def projected_polyak(oracle, w0, f_star, strategy):
     }
 
 
-def main():
+def active_return_case():
     dim = 50
-    params = dict(
-        dim=dim,
-        n_periods=300,
-        seed=0,
-        w_max= 3 / dim,
-    )
-
+    params = dict(dim=dim, n_periods=300, seed=0, w_max=3 / dim)
     prototype = ConstrainedMarkowitzOracle(**params)
-
-    base_star = constrained_reference(prototype)
-
-    base_return = prototype.ret(base_star)
+    base_return = prototype.ret(constrained_reference(prototype))
     max_return = prototype.max_feasible_return()
+    r_min = base_return + 0.5 * (max_return - base_return)
+    oracle = ConstrainedMarkowitzOracle(**params, r_min=r_min)
+    w0 = feasible_projection(np.full(dim, 1 / dim), oracle)
+    w_star = constrained_reference(oracle)
+    return oracle, w0, w_star, base_return, max_return
 
-    r_min = base_return + 0.5 * (
-            max_return - base_return
-    )
 
+def main():
+    oracle, w0, w_star, base_return, max_return = active_return_case()
+    f_star = oracle.f(w_star)
     print("Base optimal return:", base_return)
     print("Maximum feasible return:", max_return)
-    print("New required return:", r_min)
-    oracle = ConstrainedMarkowitzOracle(
-        **params, r_min=r_min
-    )
-
-    w0 = feasible_projection(
-        np.full(dim, 1 / dim), oracle
-    )
-
-    w_star = constrained_reference(oracle)
-    f_star = oracle.f(w_star)
+    print("New required return:", oracle.r_min)
     print("\n--- Reference diagnostics ---")
-    print("Dimension:", dim)
+    print("Dimension:", oracle.dim)
     print("Condition number:", np.linalg.cond(oracle.A))
     print("Gradient norm:", np.linalg.norm(oracle.grad(w_star)))
     print("Required return:", oracle.r_min)
